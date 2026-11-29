@@ -26,6 +26,7 @@
 #include "mm-broadband-bearer-samsungipcd.h"
 #include "mm-log-object.h"
 #include "mm-modem-helpers.h"
+#include "mm-bind.h"
 
 G_DEFINE_TYPE (MMBroadbandBearerSamsungipcd, mm_broadband_bearer_samsungipcd, MM_TYPE_BROADBAND_BEARER)
 
@@ -422,6 +423,13 @@ mm_broadband_bearer_samsungipcd_new (MMBroadbandModemSamsungipcd *modem,
         callback,
         user_data,
         MM_BASE_BEARER_MODEM,  modem,
+        /* Bind to the modem so the bearer inherits its D-Bus connection.
+         * MM 1.14/1.24 did this implicitly from MM_BASE_BEARER_MODEM; 1.25
+         * moved it to the generic "bind-to" mechanism (see mm-base-bearer.c
+         * PROP_BIND_TO / mm_bind_to()). Without it the bearer is never
+         * exported on the bus, so NetworkManager reads no Interface and
+         * fails with "missing data port". */
+        MM_BIND_TO,            modem,
         MM_BASE_BEARER_CONFIG, config,
         NULL);
 }
