@@ -12,17 +12,18 @@
 # Changes applied to the image:
 #   - cloud-init disabled, hostname galaxy-j4, timezone Asia/Jakarta
 #   - fstab: no root entry (p25 belongs to Android), /vendor + /efs read-only
-#   - USB tether: unudhcpd on rndis0 (phone 172.16.42.1, PC 172.16.42.2)
+#   - USB tether as a router: NetworkManager shared connection usb-share on
+#     rndis0 (phone 172.16.42.1, DHCP + DNS via dnsmasq, NAT out of wlan0 with
+#     the nftables backend: the kernel has no xtables MASQUERADE)
 #   - NetworkManager (installed in a qemu chroot) as netplan renderer for WiFi;
-#     rndis0/p2p0 unmanaged; NM waits for /vendor + /efs (firmware, MAC)
+#     p2p0 unmanaged; NM waits for /vendor + /efs (firmware, MAC)
 #   - upstream regulatory.db (WiFi/BT firmware: the kernel reads /vendor/etc/wifi
 #     directly, CONFIG_SCSC_CORE_FW_LOCATION)
 #   - kernel modules from MODULES (modules_install output of build-6.12)
 #   - root + user nata (uid 1000, password 1234, sudo) get the PC's SSH key;
 #     sshd generates its host keys on first start (ssh-keygen -A)
 #
-# Needs: sudo, qemu-aarch64 binfmt (flag F), network for apt in the chroot,
-# misc-files/unudhcpd (build_unudhcpd.sh).
+# Needs: sudo, qemu-aarch64 binfmt (flag F), network for apt in the chroot.
 #
 set -euo pipefail
 
@@ -30,11 +31,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IN="${1:-$ROOT/misc-files/ubuntu/ubuntu-24.04-server-cloudimg-arm64-root.tar.xz}"
 OUT="${2:-$ROOT/misc-files/ubuntu/ubuntu-stowaway-rootfs.tar.gz}"
 MODULES="${MODULES:-$ROOT/build-6.12-modinst-ubuntu/lib/modules}"
-UNUDHCPD="${UNUDHCPD:-$ROOT/misc-files/unudhcpd}"
 SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_rsa.pub}"
 R="${WORK:-$ROOT/ubuntu-rootfs}"
 
-for f in "$IN" "$UNUDHCPD" "$SSH_KEY"; do
+for f in "$IN" "$SSH_KEY"; do
 	[ -f "$f" ] || { echo "error: missing $f" >&2; exit 1; }
 done
 [ -d "$MODULES" ] || { echo "error: missing $MODULES (make modules_install INSTALL_MOD_PATH=...)" >&2; exit 1; }
@@ -65,27 +65,6 @@ sudo tee "$R/etc/fstab" >/dev/null <<'E'
 E
 sudo mkdir -p "$R/vendor" "$R/efs"
 
-echo "==> USB tether (unudhcpd)"
-sudo install -m 755 "$UNUDHCPD" "$R/usr/local/sbin/unudhcpd"
-sudo tee "$R/etc/systemd/system/unudhcpd.service" >/dev/null <<'E'
-[Unit]
-Description=unudhcpd DHCP server for the USB (rndis0) tether interface
-# rndis0 comes from the initramfs's configfs RNDIS gadget and comes and goes
-# with the USB cable, so bind to the netdev.
-BindsTo=sys-subsystem-net-devices-rndis0.device
-After=sys-subsystem-net-devices-rndis0.device
-
-[Service]
-ExecStartPre=/sbin/ip addr replace 172.16.42.1/24 dev rndis0
-ExecStartPre=/sbin/ip link set rndis0 up
-ExecStart=/usr/local/sbin/unudhcpd -i rndis0 -s 172.16.42.1 -c 172.16.42.2
-Restart=on-failure
-RestartSec=1
-
-[Install]
-WantedBy=multi-user.target
-E
-
 echo "==> kernel modules: $(ls "$MODULES" | tr '\n' ' ')"
 sudo mkdir -p "$R/lib/modules"
 sudo cp -a "$MODULES/." "$R/lib/modules/"
@@ -107,7 +86,7 @@ trap cleanup EXIT
 sudo chroot "$R" /bin/bash -e <<'E'
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q --no-install-recommends network-manager wpasupplicant iw wireless-regdb rfkill
+apt-get install -y -q --no-install-recommends network-manager dnsmasq-base wpasupplicant iw wireless-regdb rfkill
 apt-get clean
 id nata >/dev/null 2>&1 || useradd -m -u 1000 -s /bin/bash -G sudo,adm,dialout,video,audio,input,netdev nata
 echo 'nata:1234' | chpasswd
@@ -116,7 +95,7 @@ install -m 600 -o nata -g nata /root/.ssh/authorized_keys /home/nata/.ssh/author
 ln -sf /usr/share/zoneinfo/Asia/Jakarta /etc/localtime
 echo Asia/Jakarta > /etc/timezone
 update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream || true
-systemctl enable ssh.service NetworkManager.service unudhcpd.service
+systemctl enable ssh.service NetworkManager.service
 systemctl mask systemd-networkd-wait-online.service
 # no dm-multipath in the J4 kernel, and no SAN disks on a phone
 systemctl mask multipathd.service multipathd.socket
@@ -143,12 +122,38 @@ network:
 E
 sudo chmod 600 "$R/etc/netplan/01-network-manager-all.yaml"
 sudo mkdir -p "$R/etc/NetworkManager/conf.d" "$R/etc/systemd/system/NetworkManager.service.d"
-sudo tee "$R/etc/NetworkManager/conf.d/10-unmanaged-rndis0.conf" >/dev/null <<'E'
+sudo tee "$R/etc/NetworkManager/conf.d/10-j4.conf" >/dev/null <<'E'
+[main]
+# NM's iptables NAT needs the xtables MASQUERADE target, which the J4 kernel
+# lacks; nftables masquerade (NFT_MASQ) is built in.
+firewall-backend=nftables
+# no automatic "Wired connection 1" on rndis0 competing with usb-share
+no-auto-default=*
+
 [keyfile]
-# rndis0: USB gadget link to the PC. p2p0: the SCSC driver's Wi-Fi Direct
-# netdev; station and AP run on wlan0.
-unmanaged-devices=interface-name:rndis0;interface-name:p2p0
+# p2p0: the SCSC driver's Wi-Fi Direct netdev; station and AP run on wlan0.
+unmanaged-devices=interface-name:p2p0
 E
+# USB gadget link to the PC (rndis0 comes from the initramfs's configfs RNDIS
+# gadget): the phone routes the PC to the internet. NM runs dnsmasq for DHCP/DNS
+# and masquerades 172.16.42.0/24 out of the uplink (wlan0).
+sudo install -d -m 700 "$R/etc/NetworkManager/system-connections"
+sudo tee "$R/etc/NetworkManager/system-connections/usb-share.nmconnection" >/dev/null <<'E'
+[connection]
+id=usb-share
+type=ethernet
+interface-name=rndis0
+autoconnect=true
+autoconnect-priority=10
+
+[ipv4]
+method=shared
+address1=172.16.42.1/24
+
+[ipv6]
+method=ignore
+E
+sudo chmod 600 "$R/etc/NetworkManager/system-connections/usb-share.nmconnection"
 sudo tee "$R/etc/systemd/system/NetworkManager.service.d/wlbt.conf" >/dev/null <<'E'
 # The built-in SCSC WiFi driver reads its firmware from /vendor and the MAC
 # address from /efs when wlan0 first comes up: mount both before NM starts.
