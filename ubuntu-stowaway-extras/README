@@ -1,0 +1,21 @@
+Optional use-case scripts for build_ubuntu_stowaway.sh, which on its own builds
+a generic Ubuntu 24.04 server stowaway (USB link for SSH only, NetworkManager
+for WiFi). Select extras with EXTRAS (space separated, run in that order):
+
+  EXTRAS="usb-router wifi-repeater" HOTSPOT_SSID='My AP' HOTSPOT_PSK='secret123' \
+      ./build_ubuntu_stowaway.sh
+
+  usb-router     the phone routes the PC over USB (NM shared connection on
+                 rndis0, dnsmasq, nftables NAT out of wlan0; replaces unudhcpd)
+  wifi-repeater  WPA2 hotspot on a second interface ap0 next to the station
+                 wlan0, clients NATed out of the uplink (HOTSPOT_SSID,
+                 HOTSPOT_PSK, HOTSPOT_CHANNEL, HOTSPOT_ADDRESS)
+
+Each <name>.sh is sourced by the build after the generic setup, before the file
+capabilities are recorded and the tarball is packed. Available to it:
+  $R          the rootfs being built (write with sudo)
+  $ROOT       the repository
+  in_chroot   runs the bash script on its stdin inside the rootfs (qemu),
+              with network for apt and DEBIAN_FRONTEND=noninteractive
+A failing command aborts the build (set -e). Keep secrets in environment
+variables, not in these files.
