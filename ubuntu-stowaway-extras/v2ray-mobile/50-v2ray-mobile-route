@@ -1,0 +1,7 @@
+#!/bin/sh
+# NetworkManager dispatcher: give v2rayA's tunnel its rmnet0 route whenever
+# mobile data comes up (see /usr/local/sbin/v2ray-mobile-route)
+[ "$1" = rmnet0 ] || [ "$DEVICE_IP_IFACE" = rmnet0 ] || exit 0
+case "$2" in
+up|dhcp4-change|reapply) exec /usr/local/sbin/v2ray-mobile-route up ;;
+esac

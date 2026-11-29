@@ -4,6 +4,8 @@ for WiFi). Select extras with EXTRAS (space separated, run in that order):
 
   EXTRAS="usb-router wifi-repeater" HOTSPOT_SSID='My AP' HOTSPOT_PSK='secret123' \
       ./build_ubuntu_stowaway.sh
+  EXTRAS="usb-router wifi-repeater mobile-data v2ray-mobile" ... (router with
+      mobile data + v2ray and WiFi failover)
 
   usb-router     the phone routes the PC over USB (NM shared connection on
                  rndis0, dnsmasq, nftables NAT out of wlan0; replaces unudhcpd)
@@ -15,6 +17,12 @@ for WiFi). Select extras with EXTRAS (space separated, run in that order):
                  default internet; route-metric 900, WiFi/USB preferred).
                  Binaries come from ./build_ubuntu_modem.sh; holds modemmanager
                  at the version the plugin was built for
+  v2ray-mobile   mobile data + v2ray first, direct WiFi as failover: v2rayA
+                 (Dae Universe repo) with its tunnel on rmnet0 only, a health
+                 check that switches clients and the phone to direct WiFi when
+                 the tunnel over mobile fails and back when it works. Needs
+                 mobile-data before it; v2rayA is configured once in its web UI
+                 (:2017): server, transparent proxy tproxy, share in LAN
 
 Each <name>.sh is sourced by the build after the generic setup, before the file
 capabilities are recorded and the tarball is packed. Available to it:

@@ -1,0 +1,135 @@
+#!/bin/sh
+# Mobile data -> v2ray, WiFi -> direct, with automatic failover.
+#
+# Normally v2rayA's transparent proxy carries the USB (rndis0) and hotspot (ap0)
+# clients and the phone's own traffic through the tunnel, whose uplink is
+# mobile data only (v2ray-mobile-route). Every INTERVAL seconds this probes
+# the mobile path for real: a short-lived xray with v2rayA's active "proxy"
+# outbound bound to rmnet0 fetches PROBE_URL through the tunnel, so it tests
+# the mobile path without touching live traffic, also while failed over.
+#
+# FAILS consecutive failed probes -> failover: packets from rndis0/ap0 and the
+# phone's own traffic get v2rayA's skip mark 0x80 (packet and connection, the
+# tproxy rules restore it from the connection), so v2rayA lets them through
+# untouched and they leave over WiFi directly. v2rayA keeps running.
+# OKS consecutive good probes -> back to the tunnel (new connections; flows
+# started during the failover stay direct until they end).
+#
+# DNS: v2rayA points /etc/resolv.conf at its own resolver, a 127.x address
+# nothing listens on (its rules redirect it to :52353), and restores the file
+# if anyone edits it. That resolver only works while the tunnel does. During
+# the failover the skip mark bypasses the redirect and a dnsmasq bound to that
+# 127.x address answers instead, forwarding to the WiFi network's DNS
+# (+ 1.1.1.1). NM's dnsmasq for the USB/hotspot clients forwards to the same
+# address, so they are covered too.
+INTERVAL="${INTERVAL:-60}"
+FAILS="${FAILS:-3}"
+OKS="${OKS:-2}"
+PROBE_URL="${PROBE_URL:-https://www.gstatic.com/generate_204}"
+PROBE_PORT="${PROBE_PORT:-20999}"
+VERBOSE="${VERBOSE:-}"   # non-empty: log every probe result
+DEV=rmnet0
+CLIENTS='"rndis0", "ap0"'
+CONF=/etc/v2raya/config.json
+PROBE_CONF=/run/v2ray-failover-probe.json
+DNS_PID=/run/v2ray-failover-dnsmasq.pid
+
+log() { echo "v2ray-failover: $*"; }
+
+failover_on() {
+	nft -f - <<E
+table ip v2ray_failover
+delete table ip v2ray_failover
+table ip v2ray_failover {
+	chain prerouting {
+		type filter hook prerouting priority mangle - 20; policy accept;
+		iifname { $CLIENTS } ct mark set ct mark or 0x80 meta mark set meta mark or 0x80
+	}
+	chain output {
+		type filter hook output priority mangle - 20; policy accept;
+		ct mark set ct mark or 0x80 meta mark set meta mark or 0x80
+	}
+}
+E
+}
+failover_off() { nft delete table ip v2ray_failover 2>/dev/null || true; }
+
+# answer on v2rayA's fake resolver address with the WiFi network's DNS
+dns_wifi() {
+	[ -f "$DNS_PID" ] && kill -0 "$(cat "$DNS_PID")" 2>/dev/null && return 0
+	fake=$(sed -n 's/^nameserver \(127\.[0-9.]*\)$/\1/p' /etc/resolv.conf | grep -vx 127.0.0.53 | head -1)
+	[ -n "$fake" ] || return 0   # resolv.conf does not point at v2rayA's resolver
+	servers=""
+	for d in $(nmcli -g IP4.DNS dev show wlan0 2>/dev/null | tr '|' ' ') 1.1.1.1; do
+		servers="$servers --server=$d"
+	done
+	# shellcheck disable=SC2086
+	dnsmasq --listen-address="$fake" --bind-interfaces --port=53 --no-resolv --no-hosts \
+		--cache-size=1000 --pid-file="$DNS_PID" --user=root $servers \
+		&& log "DNS on $fake -> WiFi DNS:$servers"
+}
+dns_restore() {
+	[ -f "$DNS_PID" ] || return 0
+	kill "$(cat "$DNS_PID")" 2>/dev/null || true
+	rm -f "$DNS_PID"
+}
+
+probe() {
+	ip -4 addr show dev "$DEV" 2>/dev/null | grep -q inet || return 1
+	python3 - "$CONF" "$PROBE_CONF" "$PROBE_PORT" "$DEV" <<'P' || return 1
+import json, sys
+conf, out, port, dev = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+c = json.load(open(conf))
+proxy = [o for o in c.get("outbounds", []) if o.get("tag") == "proxy"]
+if not proxy:
+    sys.exit(1)
+o = proxy[0]
+ss = o.setdefault("streamSettings", {})
+# mark 128: v2rayA's own rules ignore the probe's traffic; bound to rmnet0
+ss["sockopt"] = {"mark": 128, "interface": dev}
+json.dump({"log": {"loglevel": "none"},
+           "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks",
+                         "settings": {"udp": False}}],
+           "outbounds": [o]}, open(out, "w"))
+P
+	/usr/bin/v2raya_core run -c "$PROBE_CONF" >/dev/null 2>&1 &
+	pid=$!
+	i=0
+	while [ $i -lt 30 ] && ! ss -ltn "sport = :$PROBE_PORT" | grep -q LISTEN; do
+		sleep 0.1; i=$((i + 1))
+	done
+	code=$(curl -s -o /dev/null -m 15 -w '%{http_code}' -x "socks5h://127.0.0.1:$PROBE_PORT" "$PROBE_URL")
+	kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+	rm -f "$PROBE_CONF"
+	[ "$code" = 204 ]
+}
+
+trap 'failover_off; dns_restore; log "stopped, failover rules removed"; exit 0' INT TERM
+failover_off
+dns_restore
+state=tunnel fail=0 ok=0
+log "probing $PROBE_URL via $DEV every ${INTERVAL}s (failover after $FAILS, back after $OKS)"
+while :; do
+	if ! pgrep -x v2raya_core >/dev/null || [ ! -f "$CONF" ]; then
+		:   # no tunnel running: v2rayA has no transparent rules, nothing to steer
+	elif probe; then
+		[ -n "$VERBOSE" ] && log "probe ok"
+		fail=0 ok=$((ok + 1))
+		if [ $state = wifi ] && [ $ok -ge $OKS ]; then
+			failover_off; dns_restore; state=tunnel; log "mobile path OK again: clients back on the v2ray tunnel"
+		fi
+	else
+		[ -n "$VERBOSE" ] && log "probe failed"
+		ok=0 fail=$((fail + 1))
+		if [ $state = tunnel ] && [ $fail -ge $FAILS ]; then
+			if failover_on; then
+				dns_wifi; state=wifi; log "mobile path failed $fail times: clients direct over WiFi"
+			else
+				log "mobile path failed $fail times, but the failover rules did not load (kernel without NF_CONNTRACK_MARK?)"
+			fi
+		fi
+	fi
+	# keep the DNS stand-in running while failed over
+	[ $state = wifi ] && dns_wifi
+	sleep "$INTERVAL" & wait $!
+done

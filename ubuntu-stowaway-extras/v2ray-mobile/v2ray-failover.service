@@ -1,0 +1,11 @@
+[Unit]
+Description=Mobile data -> v2ray tunnel, WiFi -> direct failover (probes the tunnel over rmnet0)
+After=v2raya.service NetworkManager.service
+
+[Service]
+ExecStart=/usr/local/sbin/v2ray-failover
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

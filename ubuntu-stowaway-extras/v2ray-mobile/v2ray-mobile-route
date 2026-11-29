@@ -1,0 +1,81 @@
+#!/bin/sh
+# Route the connections v2rayA opens itself (its core's tunnel to the proxy
+# server) over mobile data (rmnet0) only. Everything else, including the
+# replies of v2rayA's web UI and proxy listeners, keeps the main routing
+# table (WiFi/USB).
+#
+#   nftables: sockets in v2raya.service's cgroup, connections they initiate,
+#             to public addresses -> mark bit 0x2000 (v2rayA's own transparent
+#             proxy marks use other bits); marked packets leaving rmnet0 are
+#             masqueraded (their source address was picked on the WiFi route)
+#   routing:  fwmark 0x2000/0x2000 -> table 2000: default dev rmnet0, else
+#             unreachable (no fallback to WiFi when mobile data is down)
+#   client DNS: queries from USB (rndis0) / hotspot (ap0) clients to the
+#             phone's own dnsmasq get v2rayA's skip mark 0x80. In tproxy mode
+#             v2rayA would otherwise tproxy them to its resolver and the
+#             replies never reach the client; dnsmasq forwards to the same
+#             resolver locally, which works.
+#
+# apply: (re)load rules - run after v2raya.service (re)starts, since nft
+#        resolves the cgroup to its id when the rule is loaded
+# up:    install the rmnet0 route - run when rmnet0 comes up
+# off:   remove everything
+set -e
+MARK=0x2000
+TABLE=2000
+PRIO=900
+DEV=rmnet0
+CG=system.slice/v2raya.service
+
+route_up() {
+	if ip -4 addr show dev "$DEV" 2>/dev/null | grep -q inet; then
+		ip route replace default dev "$DEV" table "$TABLE"
+		# replies arrive on rmnet0 for flows the main table routes via WiFi
+		sysctl -qw "net.ipv4.conf.$DEV.rp_filter=2"
+	fi
+}
+
+case "$1" in
+apply)
+	[ -d "/sys/fs/cgroup/$CG" ] || { echo "v2ray-mobile-route: no cgroup $CG" >&2; exit 1; }
+	nft -f - <<E
+table ip v2ray_mobile
+delete table ip v2ray_mobile
+table ip v2ray_mobile {
+	set private {
+		type ipv4_addr; flags interval
+		elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+			     172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
+	}
+	chain output {
+		type route hook output priority mangle; policy accept;
+		socket cgroupv2 level 2 "$CG" ct direction original ip daddr != @private meta mark set meta mark or $MARK
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname "$DEV" meta mark and $MARK == $MARK masquerade
+	}
+	chain client_dns {
+		type filter hook prerouting priority mangle - 20; policy accept;
+		iifname { "rndis0", "ap0" } meta l4proto { tcp, udp } th dport 53 fib daddr type local meta mark set meta mark or 0x80
+	}
+}
+E
+	ip rule del fwmark "$MARK/$MARK" table "$TABLE" 2>/dev/null || true
+	ip rule add fwmark "$MARK/$MARK" table "$TABLE" priority "$PRIO"
+	ip route replace unreachable default metric 4000 table "$TABLE"
+	route_up
+	;;
+up)
+	route_up
+	;;
+off)
+	nft delete table ip v2ray_mobile 2>/dev/null || true
+	ip rule del fwmark "$MARK/$MARK" table "$TABLE" 2>/dev/null || true
+	ip route flush table "$TABLE" 2>/dev/null || true
+	;;
+*)
+	echo "usage: $0 apply|up|off" >&2
+	exit 2
+	;;
+esac
