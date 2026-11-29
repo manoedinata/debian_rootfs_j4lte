@@ -13,3 +13,5 @@ mainline-tools/logs/2026*
 mainline-tools/**/*.ko
 __pycache__/
 rootfs-bullseye/
+ubuntu-rootfs/
+ubuntu-build-rootfs/
